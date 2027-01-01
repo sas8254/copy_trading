@@ -2,7 +2,7 @@
 Django settings for core project.
 """
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
 import environ
@@ -170,20 +170,31 @@ CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default=REDIS_URL)
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_ACCEPT_CONTENT = ["json"]
+# Nothing reads task results; don't store one every 2 seconds.
+CELERY_TASK_IGNORE_RESULT = True
 # Zerodha operates in IST; schedule/market-hour logic should assume this.
 CELERY_TIMEZONE = env("CELERY_TIMEZONE", default="Asia/Kolkata")
 CELERY_ENABLE_UTC = True
+
+# When trading ends (IST, HH:MM). F&O moved to 15:45 on 7 December 2026.
+COPYTRADING_EQUITY_CLOSE = time.fromisoformat(env("COPYTRADING_EQUITY_CLOSE", default="15:30"))
+COPYTRADING_FNO_CLOSE = time.fromisoformat(env("COPYTRADING_FNO_CLOSE", default="15:45"))
+# The copy engine stops 5 minutes after the F&O close (see market.py).
+_day_end = datetime.combine(datetime.min, COPYTRADING_FNO_CLOSE) + timedelta(minutes=6)
 
 CELERY_BEAT_SCHEDULE = {
     # Poll master accounts for new completed orders to copy.
     "poll-master-orders": {
         "task": "copytrading.tasks.poll_master_orders",
         "schedule": 2.0,
+        # Drop passes the worker couldn't start in time instead of piling up.
+        "options": {"expires": 4},
     },
     # 2-second position reconciliation between master and copy accounts.
     "reconcile-positions-2s": {
         "task": "copytrading.tasks.reconcile_positions",
         "schedule": 2.0,
+        "options": {"expires": 4},
     },
     # Refresh F&O lot sizes each weekday morning (IST, see CELERY_TIMEZONE).
     # Also runs right after the master logs in to Zerodha.
@@ -195,6 +206,11 @@ CELERY_BEAT_SCHEDULE = {
     "sync-instruments-daily": {
         "task": "copytrading.tasks.sync_instruments",
         "schedule": crontab(hour=9, minute=0, day_of_week="mon-fri"),
+    },
+    # Once the engine has stopped: report any order it couldn't finish checking.
+    "end-of-day-check": {
+        "task": "copytrading.tasks.end_of_day_check",
+        "schedule": crontab(hour=_day_end.hour, minute=_day_end.minute, day_of_week="mon-fri"),
     },
 }
 
@@ -225,6 +241,15 @@ ENGINE_STALE_SECONDS = env.int("ENGINE_STALE_SECONDS", default=60)
 FIELD_ENCRYPTION_KEY = env("FIELD_ENCRYPTION_KEY", default="")
 # Max retries for a copy order on transient (network/5xx) failures.
 COPYTRADING_COPY_MAX_RETRIES = env.int("COPYTRADING_COPY_MAX_RETRIES", default=3)
+# Zerodha rejects MARKET / SL-M orders sent by API without "market protection"
+# (how far from the last price they may fill). -1 = Zerodha's automatic limit;
+# or a percentage above 0, up to 100.
+COPYTRADING_MARKET_PROTECTION = env.float("COPYTRADING_MARKET_PROTECTION", default=-1)
+if COPYTRADING_MARKET_PROTECTION.is_integer():
+    COPYTRADING_MARKET_PROTECTION = int(COPYTRADING_MARKET_PROTECTION)
+# A copy order still waiting to be placed after this many seconds (e.g. the
+# worker crashed) is queued again. It is never placed twice.
+COPYTRADING_REQUEUE_SECONDS = env.int("COPYTRADING_REQUEUE_SECONDS", default=45)
 # Once the master's order has filled, how long a copy order may keep waiting
 # at its own price before the rest is cancelled and filled at MARKET.
 COPYTRADING_FILL_GRACE_SECONDS = env.int("COPYTRADING_FILL_GRACE_SECONDS", default=15)

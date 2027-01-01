@@ -98,6 +98,9 @@ onMounted(load)
           </v-row>
           <p class="text-medium-emphasis text-body-2 mt-3">
             Turning copying back on never copies orders the master made while it was off.
+            If you switch from Live to Dry run, real copy orders that are still open keep following
+            the master until they finish, but no new real orders are placed. Off stops following
+            them: you get an alert for each one left open.
           </p>
         </v-card-text>
       </v-card>
@@ -128,7 +131,7 @@ onMounted(load)
           </v-row>
           <p class="text-medium-emphasis text-body-2 mt-3">
             Either way, once the master's order is done the copy is checked: if it filled less,
-            it gets {{ settings.fill_grace_seconds }} seconds to fill at its own price, then the rest is bought at market.
+            it gets {{ settings.fill_grace_seconds }} seconds to fill at its own price, then the rest is filled at market.
             If it filled more (master cancelled), you get an alert.
           </p>
         </v-card-text>

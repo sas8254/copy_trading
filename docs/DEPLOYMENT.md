@@ -64,6 +64,7 @@ not reachable from outside, admin not public, secure cookies.
 | Item | Example / notes |
 |---|---|
 | A Linux server (VPS) | Ubuntu 22.04/24.04, 1–2 vCPU, **2 GB RAM**, 20 GB disk. Any provider (DigitalOcean, Hetzner, AWS Lightsail, ...). A server in or near India keeps Zerodha calls fast. |
+| A fixed public IP address | Required by Zerodha for API orders; most VPS providers include one. Check that it survives a restart. |
 | A domain / subdomain | e.g. `trade.example.com` |
 | SSH access | `ssh you@<server-ip>` |
 | ~30 minutes | |
@@ -240,6 +241,19 @@ The server has **its own, empty database**. Set it up like the first time
 1. **Kite apps:** developers.kite.trade → My apps → each app → **Redirect URL** =
    `https://trade.example.com/kite/callback` → Save.
    (Your laptop setup stops working for login unless you keep a second Kite app for it.)
+   **Fixed IP address (required since April 2026):** Zerodha accepts API *orders* only
+   from a registered static IP. Logins, positions and order lists work from any IP, so
+   Dry run is not affected.
+   - See which IP the app really uses (this is the one to register):
+     `docker compose exec web curl -4 -s ifconfig.me`
+   - Developer console → Profile → **IP Whitelist** → add it → Update. It applies to all
+     apps of that developer account, and can be changed once per calendar week.
+   - **Several family accounts on one IP:** Zerodha's rule is one developer account for
+     the whole family. Create the apps there and add each person's client ID to the
+     apps. Only spouse, dependent children and dependent parents count as family.
+   - A normal home connection changes its IP, so Live needs this server (or a static
+     IP from your internet provider).
+   - Details: https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/static-ip
 2. **Accounts:** add master + copies with API key/secret and multipliers.
 3. **Login to Zerodha** on each.
 4. **Settings:** alert emails → **Send test email**; choose the copy style; leave

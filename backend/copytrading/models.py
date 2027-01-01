@@ -202,6 +202,10 @@ class Trade(models.Model):
         null=True, blank=True, help_text="When we first saw the order finished."
     )
     finalized = models.BooleanField(default=False)
+    position_before = models.IntegerField(
+        null=True, blank=True,
+        help_text="What the master held just before this order (- = short). Live mode only.",
+    )
 
     @property
     def is_terminal(self) -> bool:
@@ -223,6 +227,39 @@ class Trade(models.Model):
 
     def __str__(self):
         return f"{self.side} {self.quantity} {self.tradingsymbol} @ {self.account.label}"
+
+
+class CopyPlan(models.Model):
+    """How much of one master order a copy account should copy.
+
+    With a multiplier like 0.5 a single order can come to half a lot, which
+    can't be traded. `carry` remembers that leftover (signed: + = still to buy,
+    - = still to sell) and it is added to the next order of the same instrument.
+    So when the master is fully out of a position, the copy is too.
+    """
+
+    trade = models.ForeignKey(Trade, on_delete=models.CASCADE, related_name="plans")
+    account = models.ForeignKey(BrokerAccount, on_delete=models.CASCADE, related_name="plans")
+    is_dry_run = models.BooleanField(default=False)
+    carry_in = models.DecimalField(
+        max_digits=18, decimal_places=4, default=0, help_text="Leftover before this order."
+    )
+    carry = models.DecimalField(
+        max_digits=18, decimal_places=4, default=0, help_text="What this order added to it."
+    )
+    cap = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Most this account may trade for the order, because it's an exit and "
+                  "the account doesn't hold more (see services/exits.py).",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["trade", "account"], name="uniq_plan_trade_account"),
+        ]
+
+    def __str__(self):
+        return f"Plan for {self.trade_id} on {self.account_id} (carry {self.carry})"
 
 
 class CopyOrderStatus(models.TextChoices):
@@ -346,6 +383,7 @@ class AlertKind(models.TextChoices):
     ORDER_FAILED = "order_failed", "Copy order failed"
     ZERO_QTY = "zero_qty", "Zero quantity skipped"
     TOKEN_EXPIRED = "token_expired", "Login needed"
+    ENGINE = "engine", "Copy engine problem"
 
 
 class Alert(models.Model):

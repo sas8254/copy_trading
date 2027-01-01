@@ -37,12 +37,50 @@ def poll_master_orders():
     from .heartbeat import beat
     from .services.sync import run_cycle
 
-    beat()
     try:
-        return run_cycle()
-    except Exception:  # noqa: BLE001
+        result = run_cycle()
+    except Exception as exc:  # noqa: BLE001
         logger.exception("poll_master_orders failed")
+        _engine_alert(exc)
         return {"error": "exception"}
+    # Only a pass that really worked counts as "alive" (see heartbeat.py).
+    if result.get("skipped") != "previous_pass_running":
+        beat()
+        _resolve_engine_alert()
+    return result
+
+
+_CRASH_KEY = "engine-crash"
+
+
+def _engine_alert(exc: Exception):
+    from .models import AlertKind
+    from .services.alerts import raise_alert
+
+    try:
+        raise_alert(
+            AlertKind.ENGINE,
+            f"The copy engine hit an error and is not copying: {exc}",
+            dedup_key=_CRASH_KEY,
+        )
+    except Exception:  # noqa: BLE001 - e.g. the database itself is down
+        logger.exception("could not raise the engine alert")
+
+
+def _resolve_engine_alert():
+    from .models import Alert, AlertKind
+
+    Alert.objects.filter(
+        kind=AlertKind.ENGINE, dedup_key=_CRASH_KEY, resolved=False
+    ).update(resolved=True)
+
+
+@shared_task
+def end_of_day_check():
+    """Just after the engine stops for the day: report unfinished orders."""
+    from .services.sync import end_of_day_check as _check
+
+    return _check()
 
 
 @shared_task
@@ -68,7 +106,7 @@ def login_reminder():
 
 @shared_task
 def sync_instruments(account_id: int | None = None):
-    """Refresh F&O lot sizes using the master's (or given account's) token."""
+    """Refresh lot sizes and price steps using the master's (or given account's) token."""
     from .models import BrokerAccount
     from .services.accounts import sync_instruments as _sync
     from .services.positions import master_account

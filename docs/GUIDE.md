@@ -116,7 +116,8 @@ Behind the scenes these programs run (each in its own Docker container):
 You never need to restart anything for normal use. Logins, master changes and
 setting changes take effect within seconds.
 
-**Market hours.** The engine only works **Monday–Friday, 9:15 AM–3:30 PM IST**.
+**Market hours.** The engine only copies **Monday–Friday, from 9:15 AM until
+3:30 PM IST for shares and 3:45 PM for F&O** (it watches 5 minutes longer to finish its checks).
 Outside those hours it idles. (NSE holidays are not known yet; on a holiday it
 simply finds nothing to copy.)
 
@@ -480,16 +481,26 @@ Lot sizes come from Zerodha (synced daily). Shares (NSE/BSE equity) have a lot o
 | 10 shares | 1 | 3 | 30 | **30** |
 | 7 shares | 1 | 0.5 | 3.5 | **3** |
 
+**Leftovers.** What can't be traded is remembered and added to the next order of the
+same instrument, so when the master is fully out, the copy is too. With × 0.5:
+```
+Master BUY 2 lots  → copy BUY 1
+Master SELL 1 lot  → copy: half a lot, skipped and remembered
+Master SELL 1 lot  → half + half → copy SELL 1. Both are out ✅
+```
+In between, the copy can be less than one lot away from the exact amount. That is
+normal and not reported as a mismatch.
+
 **Zero-lot rule** (per copy account, "If the quantity rounds down to 0 lots"):
 
 | Option | What happens |
 |---|---|
 | Skip it and alert me (default) | Copy skipped, alert *"Copy qty rounded to 0..."* |
 | Skip it silently | Copy skipped, no alert |
-| Round up to 1 lot | 1 lot is placed |
+| Round up to 1 lot | 1 lot is placed; the extra is taken off the next order |
 
-Example: multiplier 0.5, master trades 1 lot → with "Round up" the copy trades
-1 lot; master trades 2 lots → copy trades 1 lot either way.
+Example: multiplier 0.5, master buys 1 lot → with "Round up" the copy buys
+1 lot; the master buys 1 more → the copy buys nothing, it already has its half.
 
 ---
 
@@ -534,9 +545,16 @@ at most every 15 minutes (`COPYTRADING_ALERT_EMAIL_COOLDOWN`).
 | **Copy order failed**: *"Only 100 of 150 NIFTY24OCTFUT could be copied to 'Me'."* | Final check couldn't complete the quantity | Buy/sell the rest in Zerodha |
 | **Copy order failed**: *"Could not update the copy of ... to match the master's change"* | Mirror: modifying the copy failed | Check the copy's open order in Kite and adjust it |
 | **Position mismatch**: *"Position mismatch on NFO:NIFTY24OCTFUT for 'Me': expected 150 ..., actual 75."* | The 2 s position check found a difference (Live only) | Look at Positions; fix in Zerodha. The alert clears itself once they match. |
+| **Position mismatch**: *"The master closed a position that 'Me' doesn't fully hold ... Not copied"* | The copy had nothing (or less) to exit, so the order was skipped or reduced | Usually nothing; check the copy's position |
 | **Position mismatch**: *"'Me' got 150 NIFTY24OCTFUT but should have 0 ... It holds 150 extra"* | Mirror "copy ahead" | Decide: keep or exit the extra in Zerodha |
 | **Position mismatch**: *"Order poll failed for 'Mom': ..."* / *"Could not fetch positions for ..."* | Zerodha didn't answer (network, Zerodha outage) | Usually clears by itself; if it persists, check internet / Zerodha status |
-| **Zero quantity skipped**: *"Copy qty rounded to 0 for ... (master 75 x0.5, lot 75)"* | Multiplier too small for one lot | Raise the multiplier, or set the zero-lot rule |
+| **Copy order failed**: *"Not sure if BUY 150 ... reached Zerodha"* | Zerodha didn't answer in time. The app looks for the order in the account before sending it again, so it is never doubled. | Look at the copy's orders in Kite |
+| **Copy order failed**: *"... its lot size isn't known yet"* | Lot sizes haven't been synced, and the multiplier isn't a whole number | Log in the master again |
+| **Copy order failed**: *"Copying was turned off while an order was still open"* | Off stops following real orders already placed | Keep or cancel that order in Zerodha |
+| **Copy order failed**: *"Could not cancel ..."* | The copy is still open and may fill, e.g. because Zerodha refused your IP address | Cancel it in Kite |
+| **Copy engine problem**: *"The copy engine hit an error and is not copying"* | Every pass is failing. Clears itself once it works again. | See the logs (section 15) |
+| **Copy engine problem**: *"The market closed before these orders were fully checked"* | Orders filled in the last seconds of the day | Compare the accounts on Positions |
+| **Zero quantity skipped**: *"Copy qty rounded to 0 for ... (master 75 x0.5, lot 75)"* | Multiplier too small for one lot. The leftover is added to the next order of the same instrument. | Raise the multiplier, or set the zero-lot rule |
 
 **Common reasons positions differ** (mismatch alerts): you traded manually in a
 copy account; a copy failed; positions were already open before the app started
@@ -557,7 +575,7 @@ copy account; a copy failed; positions were already open before the app started
 | Accounts | Make master | — | Moves the master role; the old master becomes a copy |
 | Accounts | Multiplier | 1 | Section 9 |
 | Accounts | If the quantity rounds down to 0 lots | Skip and alert | Section 9 |
-| Accounts | Enabled | on | Disabled accounts are ignored completely |
+| Accounts | Enabled | on | Disabled accounts get no new copies; orders already in progress are followed to the end |
 | Accounts | Zerodha user ID | blank | Guards against logging in as the wrong user |
 
 ### 12.2 `backend/.env` (development) and `deploy/.env` (server)
@@ -578,6 +596,8 @@ Changes need `docker compose up -d` in that folder to take effect.
 | `EMAIL_BACKEND`, `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS`, `DEFAULT_FROM_EMAIL` | see 4.5 | Sending alert emails. Without `EMAIL_BACKEND`, emails are only printed to the logs. |
 | `FIELD_ENCRYPTION_KEY` | 44-char base64 | Encrypts API secrets and tokens in the database. **Never change or lose it**, or you must re-enter every API secret and log in again. |
 | `COPYTRADING_FILL_GRACE_SECONDS` | `15` | Section 10 |
+| `COPYTRADING_MARKET_PROTECTION` | `-1` | How far from the last price a MARKET copy may fill. Zerodha refuses API market orders without it. `-1` = Zerodha's automatic limit, or a percentage such as `2`. |
+| `COPYTRADING_EQUITY_CLOSE`, `COPYTRADING_FNO_CLOSE` | `15:30`, `15:45` | When trading ends (IST). Change them if the exchanges change their hours. |
 | `COPYTRADING_COPY_MAX_RETRIES` | `3` | Retries for temporary errors (network, Zerodha 5xx). Margin/RMS errors are never retried. |
 | `COPYTRADING_ALERT_EMAIL_COOLDOWN` | `900` | Seconds before the same open alert is emailed again |
 | `HEARTBEAT_URL` | `https://hc-ping.com/<uuid>` | Pinged once a minute while the engine runs; an outside service alerts you if pings stop (see DEPLOYMENT.md) |
@@ -605,11 +625,19 @@ Server-only (`deploy/.env`): `SITE_ADDRESS`, see [DEPLOYMENT.md](./DEPLOYMENT.md
    never copies old orders at today's prices.
 4. **Never twice.** Each master order produces at most one copy order (plus at
    most one top-up) per copy account, even if the engine retries or runs twice.
+   Every order carries its own tag; after a timeout or crash the app looks for that
+   tag at Zerodha before sending anything again. It never copies its own orders, and
+   the same Zerodha user can't be added as two accounts.
 5. **Smart retries.** Temporary errors are retried (up to 3×); permanent ones
    (margin, RMS) fail immediately with an alert.
 6. **Final check + 2 s position check.** Differences are fixed (top-up) or reported.
 7. **Extras are never sold automatically.** You decide.
-8. **Market-hours guard.** Nothing runs outside 9:15–15:30 IST, Mon–Fri.
+   **Exits never open a position.** When the master closes a position, a copy account
+   never sells (or buys back) more than it holds. If its entry failed, you closed it by
+   hand, or the master opened it before the app started, the exit is reduced or skipped
+   and you get an alert. Without this, it could leave you short an option.
+8. **Market-hours guard.** Nothing is placed outside 9:15–15:30 (shares) /
+   9:15–15:45 (F&O) IST, Mon–Fri.
 9. **Health monitoring.** "Copy engine running" on Home, `/api/health/`, optional
    external heartbeat, 8:45 AM login reminder.
 10. **Locked down.** Every page and API call needs a login; no public sign-up;
@@ -625,11 +653,16 @@ Server-only (`deploy/.env`): `SITE_ADDRESS`, see [DEPLOYMENT.md](./DEPLOYMENT.md
 | Daily manual Zerodha login | Required by Zerodha. If missed, nothing is copied that day (reminder at 8:45). |
 | ~2 s delay (without the paid feed) | Prices can differ slightly in fast markets. Mirror avoids this for limit orders. |
 | NSE holidays unknown | Harmless: the engine polls but finds nothing. |
-| MCX / evening sessions not supported | Only 9:15–15:30 IST is watched. |
-| Existing positions are not copied | Only new orders after the baseline. Open matching positions manually. |
+| MCX / evening sessions not supported | Only NSE / BSE hours are watched. |
+| Shares after 3:30 PM | Orders in the 3:30–3:40 PM closing auction are not copied; you get an alert. |
+| Index F&O on its expiry day | Expiring contracts stop at 3:30 PM. A copy after that is refused by Zerodha and raises an alert. |
+| Fixed IP address required | Zerodha only accepts API orders from the IP address registered in your Kite developer account. Dry run works without it. See DEPLOYMENT.md section 8. |
+| Orders placed before the day's login (e.g. after-market orders) | Not copied: only orders placed after the master's login are. |
+| Existing positions are not copied | Only new orders after the baseline. Open matching positions manually. If you don't, the master's exits from them are skipped. |
+| Stop-loss placed *before* its entry has filled (Mirror) | The app can't tell it's an exit yet, so it is copied in full. If the copy's entry then fails, cancel that stop-loss by hand. The same goes for a mirrored stop-loss left open after you close the copy by hand. |
 | One master at a time | By design. |
 | No automatic database backups yet | Order history/settings would be lost with the server's disk; no money at risk. |
-| Real-order behaviour of top-ups (Zerodha's market-protection rules for API market orders) not yet verified | Start live with a small multiplier; a refused top-up raises an alert. |
+| Not yet tried with real orders | Everything is tested against a fake Zerodha only. Start live with one small order and watch it. |
 
 ---
 
@@ -680,13 +713,19 @@ multiplier. Existing positions are not adjusted, so the position check may repor
 mismatch until you fix them manually.
 
 **What if I switch the master during the day?** Only the new master's orders
-placed from that moment on are copied. Existing positions aren't touched.
+placed from that moment on are copied. Copies already in progress from the old
+master are followed until they finish. Existing positions aren't touched.
+
+**What if I go from Live to Dry run, or disable a copy account, with orders open?**
+Real copy orders already placed keep following the master (price changes, cancel)
+until they finish, but nothing new is placed; you get an alert if the copy ends up
+short. **Off** is different: it stops at once and alerts you about each order left open.
 
 **Can the login be automated?** Technically yes, but Zerodha requires the daily
 login to be done by the account holder, and it would mean storing passwords and
 2FA secrets on the server. Not supported.
 
-**Can I use it for MCX / commodities?** Not yet; only 9:15–15:30 IST is watched.
+**Can I use it for MCX / commodities?** Not yet; only NSE / BSE hours are watched.
 
 **Is my API secret safe?** It's encrypted in the database with
 `FIELD_ENCRYPTION_KEY` and never sent to the browser. Keep `.env` files private.

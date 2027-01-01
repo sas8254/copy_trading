@@ -23,6 +23,9 @@ staticfiles/
 # Docker
 *.pid
 
+# Personal Claude Code settings
+.claude/settings.local.json
+
 # IDE
 .idea/
 *.swp

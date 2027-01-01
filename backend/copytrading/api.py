@@ -67,6 +67,16 @@ class AccountViewSet(viewsets.ModelViewSet):
         serializer.save()
         broadcast({"type": "accounts_changed"})
 
+    def destroy(self, request, *args, **kwargs):
+        account = self.get_object()
+        if account_service.has_open_copies(account):
+            return Response(
+                {"detail": f"{account.label} has copy orders in progress. Cancel them or wait "
+                           "until they finish, then delete it."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     def perform_destroy(self, instance):
         instance.delete()
         broadcast({"type": "accounts_changed"})
@@ -122,7 +132,7 @@ def _checks(accounts: list[BrokerAccount], app: AppSettings) -> list[dict]:
 
     synced = Instrument.objects.aggregate(last=Max("synced_at"))["last"]
     add(bool(synced and synced >= last_token_reset()),
-        "F&O lot sizes synced today", level="warn")
+        "Lot sizes synced today", level="warn")
 
     email_ok = bool(app.alert_email_list) and "console" not in settings.EMAIL_BACKEND
     add(email_ok, "Alert emails configured", level="warn")
@@ -160,9 +170,6 @@ class PositionsView(APIView):
             rows = []
             if not master_pos.error and not copy_pos.error:
                 rows = pos.compare(master_pos, copy_pos)
-                for r in rows:
-                    p = copy_pos.positions.get((r["exchange"], r["symbol"]))
-                    r["pnl"] = p.pnl if p else None
             copies.append({
                 "id": account.id,
                 "label": account.label,

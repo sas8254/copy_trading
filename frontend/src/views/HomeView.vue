@@ -71,7 +71,7 @@ onMounted(load)
             <p>{{ mode.text }}</p>
             <p class="mt-2 text-medium-emphasis">
               Market is {{ data.market_open ? 'open' : 'closed' }}
-              {{ data.market_open ? '' : '(copying runs 9:15 AM to 3:30 PM IST, Mon to Fri)' }}.
+              {{ data.market_open ? '' : '(copying runs 9:15 AM to 3:30 PM IST for shares and 3:45 PM for F&O, Mon to Fri)' }}.
             </p>
           </v-card-text>
           <v-card-actions>

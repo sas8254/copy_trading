@@ -106,11 +106,12 @@ onBeforeUnmount(() => clearInterval(timer))
           <div v-else class="table-scroll">
             <v-table density="compact">
               <thead>
-                <tr><th>Symbol</th><th class="num">Master</th><th class="num">Expected</th><th class="num">Actual</th><th></th><th class="num">P&amp;L</th></tr>
+                <tr><th>Symbol</th><th>Product</th><th class="num">Master</th><th class="num">Expected</th><th class="num">Actual</th><th></th><th class="num">P&amp;L</th></tr>
               </thead>
               <tbody>
-                <tr v-for="r in c.rows" :key="r.exchange + r.symbol" :class="{ mismatch: !r.ok }">
+                <tr v-for="r in c.rows" :key="r.exchange + r.symbol + r.product" :class="{ mismatch: !r.ok }">
                   <td class="text-no-wrap">{{ r.symbol }} <span class="text-medium-emphasis text-caption">{{ r.exchange }}</span></td>
+                  <td>{{ r.product }}</td>
                   <td class="num">{{ r.master_qty }}</td>
                   <td class="num">{{ r.expected }}</td>
                   <td class="num">{{ r.actual }}</td>
@@ -120,7 +121,7 @@ onBeforeUnmount(() => clearInterval(timer))
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="5" class="text-medium-emphasis">Total P&amp;L</td>
+                  <td colspan="6" class="text-medium-emphasis">Total P&amp;L</td>
                   <td class="num font-weight-medium" :class="pnlColor(totalPnl(c.rows))">{{ fmtMoney(totalPnl(c.rows)) }}</td>
                 </tr>
               </tfoot>
@@ -129,8 +130,8 @@ onBeforeUnmount(() => clearInterval(timer))
         </v-card>
 
         <p class="text-medium-emphasis text-body-2">
-          Expected = master quantity × multiplier, rounded down to whole lots. Fix any mismatch
-          directly in Zerodha.
+          Expected = master quantity × multiplier, rounded down to whole lots. A difference of
+          less than one lot is normal with multipliers like 0.5. Fix any mismatch directly in Zerodha.
         </p>
       </template>
     </template>

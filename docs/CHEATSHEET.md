@@ -88,7 +88,7 @@ Server only: `./start.sh` (start/update), `./stop.sh`, admin via
 
 | Problem | Fix |
 | --- | --- |
-| Nothing copying | Mode (Settings), market hours (9:15–15:30 IST Mon–Fri), master logged in, order placed after login |
+| Nothing copying | Mode (Settings), market hours (9:15–15:30 IST shares, 15:45 F&O, Mon–Fri), master logged in, order placed after login |
 | "Copy engine running" red | `docker compose up -d`; check `docker compose logs celery_worker` |
 | Logged in as the wrong Zerodha user | Log out at kite.zerodha.com (or private window), log in again |
 | Zerodha login lands on an error page | Kite app Redirect URL = `<website>/kite/callback` |

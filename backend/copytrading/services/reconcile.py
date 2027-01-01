@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 
-from ..market import is_market_open
+from ..market import is_engine_time
 from ..models import Alert, AlertKind, AppSettings, CopyMode, Trade
 from . import positions as pos
 from .alerts import broadcast, raise_alert
@@ -22,7 +22,7 @@ def reconcile() -> dict:
     """Run one reconciliation pass. Returns a small summary dict."""
     if AppSettings.load().mode != CopyMode.LIVE:
         return {"skipped": "not_live"}
-    if not is_market_open():
+    if not is_engine_time():
         return {"skipped": "market_closed"}
 
     master = pos.master_account()
@@ -48,7 +48,7 @@ def reconcile() -> dict:
         for row in pos.compare(master_pos, copy_pos):
             if (row["exchange"], row["symbol"]) in in_flight:
                 continue
-            dedup_key = f"recon:{copy.id}:{row['exchange']}:{row['symbol']}"
+            dedup_key = f"recon:{copy.id}:{row['exchange']}:{row['symbol']}:{row['product']}"
             if row["ok"]:
                 Alert.objects.filter(
                     kind=AlertKind.MISMATCH, dedup_key=dedup_key, resolved=False
@@ -57,7 +57,7 @@ def reconcile() -> dict:
             summary["mismatches"] += 1
             raise_alert(
                 AlertKind.MISMATCH,
-                f"Position mismatch on {row['exchange']}:{row['symbol']} for "
+                f"Position mismatch on {row['exchange']}:{row['symbol']} {row['product']} for "
                 f"'{copy.label}': expected {row['expected']} (master "
                 f"{row['master_qty']} x{copy.multiplier}, lot {row['lot']}), "
                 f"actual {row['actual']}. Fix it manually in Zerodha.",

@@ -1,4 +1,4 @@
-"""Sync F&O lot sizes from Zerodha into the Instrument table.
+"""Sync lot sizes and price steps from Zerodha into the Instrument table.
 
 Normally automatic (every weekday morning and right after the master logs in).
 Run by hand only if lot sizes look wrong:
@@ -16,7 +16,7 @@ from ._utils import resolve_account
 
 
 class Command(BaseCommand):
-    help = "Sync F&O instrument lot sizes from the broker."
+    help = "Sync instrument lot sizes and price steps from the broker."
 
     def add_arguments(self, parser):
         parser.add_argument("--account", help="BrokerAccount id or label (default: master)")

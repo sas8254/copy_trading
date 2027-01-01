@@ -1,6 +1,6 @@
 """Is the copy engine alive?
 
-Every engine pass (each 2s poll) records a timestamp in Redis and, at most once
+Every engine pass that succeeds (each 2s poll) records a timestamp in Redis and, at most once
 a minute, pings HEARTBEAT_URL. Two ways to notice a dead engine:
 
 - /api/health/ returns 503 when the last pass is older than ENGINE_STALE_SECONDS

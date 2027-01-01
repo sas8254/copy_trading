@@ -6,17 +6,29 @@ import logging
 from urllib.parse import urlencode
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from ..brokers import get_client
 from ..brokers.base import BrokerError
-from ..models import AccountRole, Alert, AlertKind, Broker, BrokerAccount, Instrument
+from ..market import is_engine_time, last_token_reset
+from ..models import (
+    TERMINAL_STATUSES,
+    AccountRole,
+    Alert,
+    AlertKind,
+    Broker,
+    BrokerAccount,
+    CopyOrder,
+    CopyOrderStatus,
+    Instrument,
+)
 from .alerts import broadcast
 
 logger = logging.getLogger(__name__)
 
-# F&O segments whose lot sizes matter (NSE and BSE derivatives).
-SYNC_EXCHANGES = ("NFO", "BFO")
+# F&O for lot sizes; shares too, for their price steps (tick sizes).
+SYNC_EXCHANGES = ("NFO", "BFO", "NSE", "BSE")
 
 
 def reset_baseline(account: BrokerAccount) -> None:
@@ -40,6 +52,26 @@ def make_master(account: BrokerAccount) -> BrokerAccount:
     return account
 
 
+def same_zerodha_user(client_id: str, exclude: BrokerAccount | None = None):
+    """Another account with this Zerodha user ID. The same user as master and
+    copy would make the app copy its own orders over and over."""
+    if not client_id:
+        return None
+    return (
+        BrokerAccount.objects.filter(client_id__iexact=client_id)
+        .exclude(pk=exclude.pk if exclude else None).first()
+    )
+
+
+def has_open_copies(account: BrokerAccount) -> bool:
+    """Is the app still following real orders from or on this account?"""
+    return is_engine_time() and CopyOrder.objects.filter(
+        Q(account=account) | Q(trade__account=account),
+        trade__finalized=False, trade__observed_at__gte=last_token_reset(), is_dry_run=False,
+        status__in=(CopyOrderStatus.PENDING, CopyOrderStatus.PLACED),
+    ).exclude(broker_status__in=TERMINAL_STATUSES).exists()
+
+
 def kite_login_url(account: BrokerAccount) -> str:
     if not account.api_key or not account.api_secret:
         raise BrokerError("Add the API key and API secret first.", kind="terminal")
@@ -59,6 +91,13 @@ def complete_kite_login(account: BrokerAccount, request_token: str) -> BrokerAcc
         raise BrokerError(
             f"You logged in as {user_id}, but this account is {account.client_id}. "
             "Log out of Zerodha (kite.zerodha.com) and try again.",
+            kind="terminal",
+        )
+    other = same_zerodha_user(user_id, exclude=account)
+    if other:
+        raise BrokerError(
+            f"You logged in as {user_id}, which is already used by '{other.label}'. "
+            "Log out of Zerodha (kite.zerodha.com) and log in as the right user.",
             kind="terminal",
         )
 
@@ -88,7 +127,7 @@ def complete_kite_login(account: BrokerAccount, request_token: str) -> BrokerAcc
 
 
 def sync_instruments(account: BrokerAccount, exchanges=SYNC_EXCHANGES) -> int:
-    """Upsert lot sizes for F&O instruments. Returns rows written."""
+    """Upsert lot sizes and price steps. Returns rows written."""
     client = get_client(account)
     total = 0
     for exchange in exchanges:

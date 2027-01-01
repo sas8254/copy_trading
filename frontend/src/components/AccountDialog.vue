@@ -84,7 +84,7 @@ async function save() {
             <div class="section-title mt-4 mb-1">When copying to this account</div>
             <v-text-field
               v-model="form.multiplier" label="Quantity multiplier" type="number" min="0" step="0.5"
-              hint="2 = twice the master's quantity, 0.5 = half. Rounded down to whole lots." persistent-hint class="mb-2"
+              hint="2 = twice the master's quantity, 0.5 = half. Rounded down to whole lots; any leftover is added to the next order." persistent-hint class="mb-2"
             />
             <v-select v-model="form.zero_qty_policy" :items="zeroQtyOptions" label="If the quantity rounds down to 0 lots" />
           </template>

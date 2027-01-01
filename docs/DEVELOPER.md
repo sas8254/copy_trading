@@ -90,7 +90,8 @@ copy_trading/
 │   │   ├── models.py             Data model (section 5)
 │   │   ├── fields.py             EncryptedTextField (Fernet)
 │   │   ├── market.py             Market hours, 6 AM token-reset helper
-│   │   ├── instruments.py        Lot-size lookup + round_to_lot
+│   │   ├── instruments.py        Lot / tick size lookup + rounding
+│   │   ├── locks.py              Postgres advisory locks
 │   │   ├── heartbeat.py          Engine liveness (Redis timestamp) + external ping
 │   │   ├── services/
 │   │   │   ├── sync.py           THE COPY ENGINE: ingest master orders, follow, settle
@@ -132,14 +133,17 @@ copy_trading/
 
 | Module | Key functions |
 |---|---|
-| `services/sync.py` | `run_cycle()` (entry point, advisory lock), `ingest_master()`, `ingest_order()`, `refresh_copy_orders()`, `advance()`, `_follow()` (mirror), `settle()` (final check), `_cancel()` |
-| `services/dispatch.py` | `copy_accounts()`, `copy_quantity()`, `create_copy_order()`, `dispatch_trade()`, `order_request()`, `place_copy_order()`, `alert_failed()` |
+| `services/sync.py` | `run_cycle()` (entry point, advisory lock), `end_of_day_check()`, `ingest_master()`, `ingest_order()`, `refresh_copy_orders()`, `advance()`, `_follow()` (mirror), `settle()` (final check), `_cancel()` |
+| `services/dispatch.py` | `copy_accounts()`, `copy_quantity()`, `create_copy_order()`, `dispatch_trade()`, `requeue_stuck_orders()`, `order_request()`, `place_copy_order()`, `alert_failed()` |
 | `services/reconcile.py` | `reconcile()` |
 | `services/positions.py` | `master_account()`, `fetch()`, `compare()` |
+| `services/exits.py` | `MasterPosition.before()` (what the master held before an order), `exit_limit()` (how much of an exit a copy may trade) |
+| `services/order_fields.py` | Tag, variety and product used on copies |
 | `services/accounts.py` | `make_master()`, `reset_baseline()`, `kite_login_url()`, `complete_kite_login()`, `sync_instruments()` |
 | `services/alerts.py` | `raise_alert(kind, message, account=, dedup_key=, email=)`, `broadcast(payload)`, `send_test_email()` |
 | `market.py` | `is_market_open()`, `last_token_reset()` |
-| `instruments.py` | `lot_size_for(symbol, exchange)`, `round_to_lot(qty, lot)` |
+| `instruments.py` | `known_lot_size()` (None = F&O not synced), `lot_size_for()`, `round_to_lot(qty, lot)`, `tick_price()` |
+| `locks.py` | `try_lock(kind, id)`: Postgres advisory locks (engine pass, placing one order) |
 | `heartbeat.py` | `beat()`, `seconds_since_last_run()`, `engine_alive()` |
 
 ---
@@ -184,8 +188,16 @@ copy_trading/
 | `cancel_requested_at` | Throttles cancel retries (10 s) |
 | `error_code`, `error_kind` (`transient`/`terminal`), `error_message` | |
 
+### `CopyPlan`
+One per `(trade, copy account)`: `carry_in` (leftover before this order) and `carry`
+(what this order adds), both signed (+ = still to buy). `copy_quantity()` adds the sum of
+earlier `carry` values for the same instrument + product to `master_qty × multiplier`
+before rounding to lots, so fractional multipliers always end flat when the master does.
+Live and dry-run leftovers are kept apart; MIS leftovers last one day. `cap` limits the
+quantity of an exit to what the account holds (null = no limit).
+
 ### `Instrument`
-Lot/tick size per `(broker, exchange, tradingsymbol)`; NFO + BFO synced daily.
+Lot/tick size per `(broker, exchange, tradingsymbol)`; NFO, BFO, NSE, BSE synced daily.
 
 ### `Alert`
 `kind` (`mismatch`, `order_failed`, `zero_qty`, `token_expired`), `account`,
@@ -197,28 +209,32 @@ duplicated; email at most every `COPYTRADING_ALERT_EMAIL_COOLDOWN` s.
 
 ## 6. The copy engine in detail
 
-`tasks.poll_master_orders` (every 2 s) → `heartbeat.beat()` → `sync.run_cycle()`:
+`tasks.poll_master_orders` (every 2 s) → `sync.run_cycle()` → `heartbeat.beat()` (only if the pass worked):
 
 ```
 run_cycle()
- ├─ market closed?            → return {"skipped": "market_closed"}
+ ├─ outside engine time?      → return {"skipped": "market_closed"}
  ├─ pg_try_advisory_lock      → busy? return {"skipped": "previous_pass_running"}
  └─ _cycle()
      ├─ finalize trades older than today's 6 AM reset
      ├─ ingest_master(master)              (GET master orders once)
      │    ├─ first run: set baseline, return
      │    └─ ingest_order(o) for each order:
-     │         ├─ before baseline → ignore
      │         ├─ existing Trade → _update_trade (qty/price/status/filled)
+     │         ├─ our own tag, or before baseline → ignore
      │         └─ new: style = settings.copy_style (ON_FILL for non-"regular" variety)
      │              wanted? on_fill: terminal & filled>0 ; mirror: open, or terminal & filled>0
      │              create Trade; mode OFF → finalized (record only)
      │              on_fill            → dispatch_trade(filled_quantity)
      │              mirror & open      → dispatch_trade(quantity)
+     ├─ former masters whose copies are still open: update their known trades only
+     ├─ requeue_stuck_orders()             (pending for > COPYTRADING_REQUEUE_SECONDS)
      ├─ refresh_copy_orders(trades)        (GET orders once per copy account)
      │    update broker_status / filled; REJECTED → alert
      └─ advance(trade) for each unfinalized trade:
-          ├─ mode OFF          → finalize
+          ├─ mode OFF          → finalize; alert for each real order left open
+          ├─ accounts = enabled copies (allow_new) + accounts with real orders on this
+          │   trade (disabled / master switched: followed, but allow_new=False)
           ├─ mirror & open     → _follow(): create missing copy; diff (qty,type,price,trigger)
           │                       vs placed_* → modify_order (or record, in dry run)
           └─ terminal / on_fill→ settle() per copy account; all done → finalized
@@ -235,7 +251,7 @@ main open at broker:
 top-up pending/open                 → wait
 any failed / rejected               → done (already alerted)
 gap = target - (main.filled + top.filled)
-gap > 0, no top-up yet              → create top-up (MARKET), wait
+gap > 0, no top-up yet              → create top-up (MARKET), wait (only if live and allow_new)
 gap > 0, top-up done                → alert "Only X of Y"
 gap < 0                             → alert "holds N extra" (never auto-exit)
                                     → done
@@ -250,25 +266,40 @@ already filled; nothing touches the broker.
 |---|---|---|---|
 | top-up | MARKET | — | — |
 | mirror main | master's | master's limit | master's trigger |
-| on_fill main, LIMIT | LIMIT | master's **average** fill price | — |
+| on_fill main, LIMIT | LIMIT | master's **average** fill price, rounded to the tick size (BUY up, SELL down); the master's limit if the tick is unknown | — |
 | on_fill main, MARKET/SL/SL-M | MARKET | — | — |
 
-All copies carry `tag="copytrade"` and the master's `product` and `variety`.
+All copies use `variety="regular"`, the tag `copytrade<CopyOrder id>` and the master's
+`product` (special products such as CO become MIS). MARKET and SL-M orders also send
+`market_protection` (`COPYTRADING_MARKET_PROTECTION`).
 
-**Placement** (`place_copy_order`, Celery task with retries): re-reads mode (Off →
+**Placement** (`place_copy_order`, Celery task with retries): takes a lock per order. If
+`attempts > 0`, an earlier call may have reached Zerodha, so it first looks for the tag in
+the order book and adopts the order if found. `attempts` is saved *before* each call, so
+this also covers a crash. Then it re-reads mode (Off →
 skipped; dry run → simulated), skips a mirror copy whose master was already
 cancelled/rejected, places, records `placed_*`. Transient `BrokerError` →
 Celery retry with exponential backoff (2, 4, 8 … s, max
-`COPYTRADING_COPY_MAX_RETRIES`); terminal → `failed` + alert.
+`COPYTRADING_COPY_MAX_RETRIES`); terminal → `failed` + alert. An error with
+`unsure=True` on the last try stays `pending` and is checked again by the requeue.
+
+**Exit check** (`services/exits.py`, live only). On ingest, `Trade.position_before` is set
+from the master's positions and today's orders: counting back from the current position
+(handles MIS ↔ NRML conversions), or forward from yesterday's if the positions list is out of
+date. If the order closes a position, placing first checks the copy's position:
+`limit = held + what the master newly opens × multiplier`. Copies of other orders still being
+filled count as held, so a fast exit or a stop-loss right after the entry isn't blocked.
+Below the wanted quantity → `CopyPlan.cap`, alert, reduced or skipped. Opening orders need
+no extra call. If the master's positions can't be read, the order waits for the next pass.
 
 **Reconcile** (`reconcile.reconcile`, every 2 s, live only): compares net
-positions via `positions.compare`, skipping symbols that have unfinalized
+positions per instrument + product via `positions.compare` (less than one lot off is ok), skipping symbols that have unfinalized
 trades; mismatch → alert (dedup per account+symbol), match → auto-resolve.
 
 **Invariants**
 - One `Trade` per master order (unique constraint) and one `CopyOrder` per
   `(trade, account, kind)`. Creation uses `get_or_create`, so passes are idempotent.
-- Passes never overlap (Postgres advisory lock `74201`).
+- Passes never overlap (Postgres advisory lock, `locks.ENGINE`).
 - Each pass works from the current broker state, so a failed step is retried next pass.
 - Baseline resets on: becoming master, master login, mode Off → on.
 
@@ -278,10 +309,11 @@ trades; mismatch → alert (dedup per account+symbol), match → auto-resolve.
 
 | Task | Schedule | Purpose |
 |---|---|---|
-| `poll_master_orders` | every 2 s | Heartbeat + copy engine pass |
+| `poll_master_orders` | every 2 s | Copy engine pass + heartbeat |
 | `reconcile_positions` | every 2 s | Position check (live + market hours) |
 | `login_reminder` | Mon–Fri 08:45 IST | Alert/email if an enabled account isn't logged in |
-| `sync_instruments` | Mon–Fri 09:00 IST, and after the master logs in | NFO + BFO lot sizes |
+| `sync_instruments` | Mon–Fri 09:00 IST, and after the master logs in | Lot sizes and price steps (NFO, BFO, NSE, BSE) |
+| `end_of_day_check` | Mon–Fri, 6 min after the F&O close (15:51) | Alert about orders that never got their final check, then close them |
 | `place_copy_order` | on demand | Place one copy order (retries) |
 | `kite_ticker` (process) | always running | If `instant_feed`: on a Zerodha order event, queue an immediate `poll_master_orders` |
 
@@ -306,7 +338,8 @@ class BrokerClient(ABC):
     def cancel_order(self, order_id, *, variety): ...
 ```
 
-Errors are raised as `BrokerError(message, kind="transient"|"terminal", code="token"|"")`.
+Errors are raised as `BrokerError(message, kind="transient"|"terminal", code="token"|"", unsure=bool)`.
+`unsure` = the order may have reached the broker (timeout, 5xx).
 `zerodha.py` classifies: Kite `TokenException`, `PermissionException`,
 `InputException`, `OrderException` and messages containing margin/RMS/circuit/
 invalid/… → **terminal**; everything else (network, 5xx) → **transient**.
@@ -536,7 +569,7 @@ cd backend
 docker compose exec web python manage.py test copytrading
 ```
 
-52 tests, no network: `FakeClient` replaces the broker with an in-memory Zerodha
+118 tests, no network: `FakeClient` replaces the broker with an in-memory Zerodha
 (order books per account, positions, placed/modified/cancelled logs). Copy
 orders are placed inline (Celery `.delay` patched), market hours are forced open,
 grace period 0, cache in memory.
@@ -549,6 +582,12 @@ grace period 0, cache in memory.
 | `AccountServiceTests` | make master, login, wrong user, encryption at rest |
 | `ApiTests` | auth, no registration, secrets hidden, edit rules, login flow, settings, positions, overview |
 | `OperationsTests` | health/heartbeat, login rate limit, login reminder |
+| `test_safety.NeverTwiceTests` | timeouts, lost tasks, own orders |
+| `test_safety.OrderDetailsTests` | price steps, special varieties, close, market protection |
+| `test_safety.QuantityTests` | leftovers, exact rounding, unknown lot size |
+| `test_safety.InProgressTests` | re-login, master switch, disable, Live → Dry run / Off, end of day, delete |
+| `test_exits.ExitTests` | exits limited to what the copy holds; normal exits never blocked |
+| `test_safety.SafeguardTests`, `MarketHoursTests` | duplicate users, products, engine crash, closing times |
 
 Writing a test, e.g. a mirror scenario:
 ```python

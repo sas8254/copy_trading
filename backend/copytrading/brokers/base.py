@@ -40,15 +40,22 @@ class Position:
     last_price: Optional[Decimal] = None
     pnl: Optional[Decimal] = None
     product: str = ""
+    overnight_quantity: int = 0  # part of it carried over from yesterday
 
 
 class BrokerError(Exception):
-    """Base error. `kind` distinguishes retryable vs terminal failures."""
+    """Base error. `kind` distinguishes retryable vs terminal failures.
 
-    def __init__(self, message: str, *, kind: str = "transient", code: str = ""):
+    `unsure` means an order may have reached the broker even though the call
+    failed (e.g. a timeout): look for it in the order book before retrying.
+    """
+
+    def __init__(self, message: str, *, kind: str = "transient", code: str = "",
+                 unsure: bool = False):
         super().__init__(message)
         self.kind = kind  # "transient" | "terminal"
         self.code = code
+        self.unsure = unsure
 
 
 class BrokerClient(ABC):

@@ -77,7 +77,8 @@ function askMakeMaster(a) {
   askConfirm(
     `Make ${a.label} the master?`,
     `Trades in ${a.label} will be copied to all other enabled accounts.` +
-      (master.value ? ` ${master.value.label} becomes a copy account.` : ''),
+      (master.value ? ` ${master.value.label} becomes a copy account.` : '') +
+      ' Copies already in progress are still followed until they finish.',
     () => run(a, () => makeMaster(a.id), `${a.label} is now the master.`),
   )
 }

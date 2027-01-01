@@ -11,6 +11,10 @@
      the grace period is cancelled; any gap is filled with a MARKET top-up; a
      copy that filled more than the master is reported (never auto-exited).
 
+Real orders the app has placed are followed until they finish, even after the
+copy account is disabled, the master is switched or the mode goes back to dry
+run; in those cases nothing new is placed. Only "off" stops following them.
+
 Each pass is idempotent and works from current state, so a missed or failed
 step is simply retried on the next pass. A Postgres advisory lock keeps passes
 from overlapping.
@@ -19,16 +23,16 @@ from overlapping.
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import IntegrityError, connection
+from django.db import IntegrityError
 from django.utils import timezone
 
 from ..brokers import get_client
 from ..brokers.base import BrokerError
-from ..market import IST, is_market_open, last_token_reset
+from ..locks import ENGINE, try_lock
+from ..market import IST, is_engine_time, last_token_reset, to_ist
 from ..models import (
     OPEN_STATUSES,
     TERMINAL_STATUSES,
@@ -44,35 +48,31 @@ from ..models import (
     Trade,
 )
 from .alerts import broadcast, raise_alert
-from .dispatch import alert_failed, copy_accounts, copy_quantity, create_copy_order, dispatch_trade
+from .dispatch import (
+    alert_failed,
+    copy_accounts,
+    copy_quantity,
+    create_copy_order,
+    dispatch_trade,
+    limit_exit,
+    requeue_stuck_orders,
+)
+from .exits import MasterPosition, closes_position, exit_limit
+from .order_fields import VARIETY, is_our_order
 from .positions import master_account
 
 logger = logging.getLogger(__name__)
 
-_LOCK_KEY = 74201  # arbitrary id for pg_try_advisory_lock
 _CANCEL_RETRY_SECONDS = 10
 
 
 def run_cycle() -> dict:
-    if not is_market_open():
+    if not is_engine_time():
         return {"skipped": "market_closed"}
-    with _lock() as acquired:
+    with try_lock(ENGINE) as acquired:
         if not acquired:
             return {"skipped": "previous_pass_running"}
         return _cycle()
-
-
-@contextmanager
-def _lock():
-    with connection.cursor() as cur:
-        cur.execute("SELECT pg_try_advisory_lock(%s)", [_LOCK_KEY])
-        acquired = cur.fetchone()[0]
-    try:
-        yield acquired
-    finally:
-        if acquired:
-            with connection.cursor() as cur:
-                cur.execute("SELECT pg_advisory_unlock(%s)", [_LOCK_KEY])
 
 
 def _cycle() -> dict:
@@ -91,14 +91,45 @@ def _cycle() -> dict:
         except BrokerError as exc:
             summary["errors"] += 1
             _poll_alert(master, exc)
+    for account in _former_masters(master):
+        try:
+            for o in get_client(account).orders():
+                ingest_order(account, o, app, new=False)
+        except BrokerError as exc:
+            summary["errors"] += 1
+            _poll_alert(account, exc)
 
+    requeue_stuck_orders()
     trades = list(Trade.objects.filter(finalized=False).select_related("account"))
     summary["open_trades"] = len(trades)
     if trades:
         refresh_copy_orders(trades)
         for trade in trades:
-            advance(trade, app.mode)
+            try:
+                advance(trade, app.mode)
+            except Exception as exc:  # noqa: BLE001 - one bad order must not block the rest
+                logger.exception("could not process trade %s", trade.id)
+                summary["errors"] += 1
+                raise_alert(
+                    AlertKind.ENGINE,
+                    f"Could not process the master's {trade.tradingsymbol} order: {exc}. "
+                    f"Please check it in Zerodha.",
+                    account=trade.account,
+                    dedup_key=f"trade:{trade.id}",
+                )
     return summary
+
+
+def _former_masters(master: BrokerAccount | None) -> list[BrokerAccount]:
+    """Accounts that are no longer the (enabled) master but still have orders
+    whose real copies we're following."""
+    return list(
+        BrokerAccount.objects.filter(
+            trades__finalized=False,
+            trades__copy_orders__status=CopyOrderStatus.PLACED,
+            trades__copy_orders__is_dry_run=False,
+        ).exclude(pk=master.pk if master else None).distinct()
+    )
 
 
 # ---------------------------------------------------------------- master side
@@ -121,19 +152,22 @@ def ingest_master(master: BrokerAccount, app: AppSettings) -> int:
     return sum(ingest_order(master, o, app) for o in orders)
 
 
-def ingest_order(master: BrokerAccount, o: dict, app: AppSettings) -> bool:
+def ingest_order(master: BrokerAccount, o: dict, app: AppSettings, *, new=True) -> bool:
     """Create or update the Trade for one master order. Returns True if a new
-    Trade was created."""
+    Trade was created. new=False only updates orders we already know."""
     order_id = o.get("order_id") or ""
     if not order_id:
         return False
-    ts = _to_aware(o.get("order_timestamp"))
-    if master.copy_orders_since and ts is not None and ts < master.copy_orders_since:
-        return False
-
+    # Known orders are always kept up to date, even when they are older than the
+    # baseline (it moves when the master logs in again during the day).
     trade = Trade.objects.filter(account=master, broker_order_id=order_id).first()
     if trade:
         _update_trade(trade, o)
+        return False
+    if not new or is_our_order(o):  # never copy a copy
+        return False
+    ts = to_ist(o.get("order_timestamp"))
+    if master.copy_orders_since and ts is not None and ts < master.copy_orders_since:
         return False
 
     status = o.get("status", "")
@@ -147,10 +181,16 @@ def ingest_order(master: BrokerAccount, o: dict, app: AppSettings) -> bool:
     if not wanted:
         return False
 
+    # If Zerodha doesn't answer here, the order is picked up on the next pass.
+    before = (
+        MasterPosition(master).before(o, is_open=status in OPEN_STATUSES)
+        if app.mode == CopyMode.LIVE else None
+    )
     try:
         trade, created = Trade.objects.get_or_create(
             account=master, broker_order_id=order_id,
-            defaults={**_order_fields(o), "copy_style": style, "placed_at": ts},
+            defaults={**_order_fields(o), "copy_style": style, "placed_at": ts,
+                      "position_before": before},
         )
     except IntegrityError:
         return False
@@ -276,18 +316,53 @@ def refresh_copy_orders(trades: list[Trade]) -> None:
 def advance(trade: Trade, mode: str) -> None:
     if mode == CopyMode.OFF:
         # Off stops all work; copy orders already at the broker are left as is.
-        trade.finalized = True
-        trade.save(update_fields=["finalized"])
+        _alert_left_open(trade)
+        _finalize(trade)
         return
-    accounts = list(copy_accounts())
+
+    # Accounts that may get new orders for this trade.
+    master = trade.account
+    current = (
+        {a.pk: a for a in copy_accounts()} if master.is_master and master.active else {}
+    )
+    # Accounts that already have real orders for it: see those through.
+    started = {
+        co.account_id: co.account
+        for co in CopyOrder.objects.filter(
+            trade=trade, status__in=(CopyOrderStatus.PENDING, CopyOrderStatus.PLACED),
+            is_dry_run=False,
+        ).select_related("account")
+    }
+    accounts = {**started, **current}
+
     if trade.copy_style == CopyStyle.MIRROR and not trade.is_terminal:
-        for account in accounts:
-            _follow(trade, account, mode)
+        for pk, account in accounts.items():
+            _follow(trade, account, mode, allow_new=pk in current)
+        if not accounts and not (master.is_master and master.active):
+            _finalize(trade)  # nobody is left to copy it to
         return
-    done = [settle(trade, account, mode) for account in accounts]
+    done = [settle(trade, account, mode, allow_new=pk in current)
+            for pk, account in accounts.items()]
     if all(done):
-        trade.finalized = True
-        trade.save(update_fields=["finalized"])
+        _finalize(trade)
+
+
+def _finalize(trade: Trade) -> None:
+    trade.finalized = True
+    trade.save(update_fields=["finalized"])
+
+
+def _alert_left_open(trade: Trade) -> None:
+    for co in trade.copy_orders.select_related("account"):
+        if co.is_open_at_broker:
+            raise_alert(
+                AlertKind.ORDER_FAILED,
+                f"Copying was turned off while an order was still open on '{co.account.label}': "
+                f"{trade.side} {co.computed_quantity} {trade.tradingsymbol}. The app no longer "
+                f"follows it; keep it or cancel it in Zerodha.",
+                account=co.account,
+                dedup_key=f"leftopen:{co.id}",
+            )
 
 
 def _copies(trade: Trade, account: BrokerAccount) -> dict[str, CopyOrder]:
@@ -299,17 +374,17 @@ def _copies(trade: Trade, account: BrokerAccount) -> dict[str, CopyOrder]:
     }
 
 
-def _follow(trade: Trade, account: BrokerAccount, mode: str) -> None:
+def _follow(trade: Trade, account: BrokerAccount, mode: str, *, allow_new: bool) -> None:
     """Mirror: keep the copy in line with the master's open order."""
     main = _copies(trade, account).get(CopyOrderKind.COPY)
     if main is None:
         # Account enabled (or created) after the master placed the order.
-        if trade.status in OPEN_STATUSES:
-            create_copy_order(trade, account, copy_quantity(trade, account, trade.quantity),
-                              mode=mode)
+        if allow_new and trade.status in OPEN_STATUSES:
+            qty = copy_quantity(trade, account, trade.quantity, mode=mode)
+            create_copy_order(trade, account, qty, mode=mode)
         return
 
-    qty = copy_quantity(trade, account, trade.quantity, alert=False)
+    qty = copy_quantity(trade, account, trade.quantity, alert=False, mode=mode)
     want = (qty, trade.order_type, _norm(trade.price), _norm(trade.trigger_price))
     have = (main.placed_quantity, main.placed_order_type,
             _norm(main.placed_price), _norm(main.placed_trigger_price))
@@ -322,9 +397,17 @@ def _follow(trade: Trade, account: BrokerAccount, mode: str) -> None:
     if not main.is_open_at_broker or qty <= main.filled_quantity:
         return  # nothing left to modify; settle() sorts out the quantities
     try:
+        if qty > (main.placed_quantity or 0) and closes_position(trade):
+            # The master enlarged an exit: don't go beyond what this account holds.
+            room = qty - main.filled_quantity
+            allowed = exit_limit(trade, account, room, grown=True)
+            if allowed < room:
+                keep = max(main.filled_quantity + allowed, main.placed_quantity or 0)
+                limit_exit(main, keep, qty)
+                return  # any other change goes out on the next pass
         get_client(account).modify_order(
             main.broker_order_id,
-            variety=trade.variety or "regular",
+            variety=VARIETY,
             quantity=qty,
             order_type=trade.order_type,
             price=float(trade.price) if trade.price is not None else None,
@@ -353,22 +436,24 @@ def _record_modification(co: CopyOrder, want: tuple) -> None:
                "copy": co.account.label})
 
 
-def settle(trade: Trade, account: BrokerAccount, mode: str) -> bool:
+def settle(trade: Trade, account: BrokerAccount, mode: str, *, allow_new: bool = True) -> bool:
     """Final check once the master's order has finished. Returns True when
     this copy account is done."""
     copies = _copies(trade, account)
     main, top = copies.get(CopyOrderKind.COPY), copies.get(CopyOrderKind.TOPUP)
-    target = copy_quantity(trade, account, trade.filled_quantity, alert=main is None)
+    target = copy_quantity(trade, account, trade.filled_quantity, alert=main is None, mode=mode)
 
-    if mode != CopyMode.LIVE or (main and main.is_dry_run):
+    if any(c.status == CopyOrderStatus.PENDING for c in copies.values()):
+        return False  # still being placed
+    real = any(c.status == CopyOrderStatus.PLACED and not c.is_dry_run for c in copies.values())
+    if not real and (mode != CopyMode.LIVE or (main and main.is_dry_run)):
         # Dry run: nothing real to reconcile. Simulate a copy for orders that
         # filled before a mirror copy could be placed.
-        if main is None and top is None and target:
+        if allow_new and main is None and top is None and target:
             create_copy_order(trade, account, target, kind=CopyOrderKind.TOPUP, mode=mode)
-        return not any(c.status == CopyOrderStatus.PENDING for c in copies.values())
+            return False
+        return True
 
-    if main and main.status == CopyOrderStatus.PENDING:
-        return False  # still being placed
     if main and main.is_open_at_broker:
         grace = settings.COPYTRADING_FILL_GRACE_SECONDS
         finished = trade.completed_at or timezone.now()
@@ -376,7 +461,7 @@ def settle(trade: Trade, account: BrokerAccount, mode: str) -> bool:
             return False  # give the copy a chance to fill at its own price
         _cancel(main)
         return False  # wait for the cancel to show up
-    if top and (top.status == CopyOrderStatus.PENDING or top.is_open_at_broker):
+    if top and top.is_open_at_broker:
         return False
     if any(c.status == CopyOrderStatus.FAILED or c.broker_status == "REJECTED"
            for c in (main, top) if c):
@@ -384,7 +469,7 @@ def settle(trade: Trade, account: BrokerAccount, mode: str) -> bool:
 
     copied = sum(c.filled_quantity for c in (main, top) if c)
     gap = target - copied
-    if gap > 0 and top is None:
+    if gap > 0 and top is None and allow_new and mode == CopyMode.LIVE:
         create_copy_order(trade, account, gap, kind=CopyOrderKind.TOPUP, mode=mode)
         return False
     if gap > 0:
@@ -414,36 +499,31 @@ def _cancel(co: CopyOrder) -> None:
         now - co.cancel_requested_at
     ).total_seconds() < _CANCEL_RETRY_SECONDS:
         return
+    retrying = co.cancel_requested_at is not None
     co.cancel_requested_at = now
     co.save(update_fields=["cancel_requested_at"])
     try:
         get_client(co.account).cancel_order(
-            co.broker_order_id, variety=co.trade.variety or "regular"
+            co.broker_order_id, variety=VARIETY
         )
     except BrokerError as exc:
         # Usually "already complete/cancelled"; the next refresh shows which.
         logger.info("Cancel of copy order %s failed: %s", co.id, exc)
+        if retrying:  # still open after the first try: really can't be cancelled
+            raise_alert(
+                AlertKind.ORDER_FAILED,
+                f"Could not cancel {co.trade.side} {co.computed_quantity} "
+                f"{co.trade.tradingsymbol} on '{co.account.label}': {exc}. It may still fill; "
+                f"cancel it in Zerodha.",
+                account=co.account,
+                dedup_key=f"cancelfail:{co.id}",
+            )
 
 
 # ------------------------------------------------------------------- helpers
 
 def _norm(v):
     return Decimal(str(v)).normalize() if v is not None else None
-
-
-def _to_aware(ts):
-    if ts is None:
-        return None
-    if isinstance(ts, str):
-        from datetime import datetime
-
-        try:
-            ts = datetime.fromisoformat(ts)
-        except ValueError:
-            return None
-    if timezone.is_naive(ts):
-        return ts.replace(tzinfo=IST)  # Kite timestamps are IST
-    return ts
 
 
 def _dec(v):
@@ -454,3 +534,26 @@ def _dec(v):
         return d if d != 0 else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def end_of_day_check() -> dict:
+    """After the last pass: report orders that never got their final check."""
+    trades = list(
+        Trade.objects.filter(finalized=False, copy_orders__is_dry_run=False)
+        .exclude(copy_orders__status=CopyOrderStatus.SIMULATED).distinct()
+    )
+    # A limit order that simply never filled on either side is nothing to report.
+    trades = [
+        t for t in trades
+        if t.filled_quantity or any(c.filled_quantity for c in t.copy_orders.all())
+    ]
+    if trades:
+        what = ", ".join(f"{t.side} {t.quantity} {t.tradingsymbol}" for t in trades)
+        raise_alert(
+            AlertKind.ENGINE,
+            f"The market closed before these orders were fully checked: {what}. "
+            f"Compare the accounts on the Positions page.",
+            dedup_key=f"eod:{timezone.now().astimezone(IST).date()}",
+        )
+    Trade.objects.filter(finalized=False).update(finalized=True)
+    return {"unfinished": len(trades)}

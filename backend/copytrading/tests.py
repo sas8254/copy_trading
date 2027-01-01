@@ -42,6 +42,7 @@ class FakeClient:
 
     books: dict = {}
     positions_by_key: dict = {}
+    held: dict = {}  # carried over from yesterday: {api_key: quantity}
     placed: list = []
     modified: list = []
     cancelled: list = []
@@ -50,7 +51,7 @@ class FakeClient:
 
     @classmethod
     def reset(cls):
-        cls.books, cls.positions_by_key = {}, {}
+        cls.books, cls.positions_by_key, cls.held = {}, {}, {}
         cls.placed, cls.modified, cls.cancelled = [], [], []
         cls.fail = None
 
@@ -59,7 +60,17 @@ class FakeClient:
         self.book = FakeClient.books.setdefault(account.api_key, {})
 
     def positions(self):
-        return FakeClient.positions_by_key.get(self.account.api_key, [])
+        key = self.account.api_key
+        if key in FakeClient.positions_by_key:
+            return FakeClient.positions_by_key[key]
+        held = {"NRML": FakeClient.held.get(key, 0)}
+        net = dict(held)
+        for o in self.book.values():
+            signed = o["filled_quantity"] * (1 if o["transaction_type"] == "BUY" else -1)
+            net[o["product"]] = net.get(o["product"], 0) + signed
+        return [Position(tradingsymbol="NIFTYFUT", exchange="NFO", net_quantity=qty,
+                         product=product, overnight_quantity=held.get(product, 0),
+                         pnl=Decimal("0")) for product, qty in net.items()]
 
     def orders(self):
         return [dict(o) for o in self.book.values()]
@@ -71,7 +82,9 @@ class FakeClient:
         self.book[order_id] = {
             "order_id": order_id, "status": "OPEN", "quantity": req.quantity,
             "filled_quantity": 0, "order_type": req.order_type, "price": req.price,
-            "trigger_price": req.trigger_price, "variety": req.variety,
+            "trigger_price": req.trigger_price, "variety": req.variety, "tag": req.tag,
+            "tradingsymbol": req.tradingsymbol, "exchange": req.exchange,
+            "transaction_type": req.transaction_type, "product": req.product,
         }
         FakeClient.placed.append((self.account.label, req))
         return order_id
@@ -111,12 +124,13 @@ class CopyTradingTestCase(TestCase):
         from django.core.cache import cache
 
         cache.clear()
-        for target in ("positions", "dispatch", "accounts", "sync"):
+        for target in ("positions", "dispatch", "accounts", "sync", "exits"):
             self.enterContext(patch(f"copytrading.services.{target}.get_client", fake_get_client))
         # Celery isn't running in tests: place copy orders inline.
         self.enterContext(patch("copytrading.tasks.place_copy_order.delay",
                                 side_effect=dispatch.place_copy_order))
         self.enterContext(patch("copytrading.tasks.sync_instruments.delay"))
+        self.enterContext(patch("copytrading.services.exits.LOOK_DELAY", 0))
         FakeClient.reset()
         now = timezone.now() - timedelta(minutes=1)
         self.master = BrokerAccount.objects.create(
@@ -127,7 +141,8 @@ class CopyTradingTestCase(TestCase):
             label="Me", role=AccountRole.COPY, api_key="ck", api_secret="cs",
             access_token="ct", token_updated_at=now, multiplier=Decimal("2"),
         )
-        Instrument.objects.create(exchange="NFO", tradingsymbol="NIFTYFUT", lot_size=65)
+        Instrument.objects.create(exchange="NFO", tradingsymbol="NIFTYFUT", lot_size=65,
+                                  tick_size=Decimal("0.05"))
         self.set_mode(CopyMode.LIVE)
 
     def set_mode(self, mode=None, style=None):

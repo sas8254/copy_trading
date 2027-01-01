@@ -2,6 +2,7 @@ from django.conf import settings
 from rest_framework import serializers
 
 from .models import AppSettings, BrokerAccount, CopyOrder, Trade
+from .services.accounts import same_zerodha_user
 
 
 class BrokerAccountSerializer(serializers.ModelSerializer):
@@ -23,6 +24,14 @@ class BrokerAccountSerializer(serializers.ModelSerializer):
 
     def get_has_api_secret(self, obj):
         return bool(obj.api_secret)
+
+    def validate_client_id(self, value):
+        # Two accounts may share an API key (one Kite app can hold several family
+        # members), but never the same Zerodha user.
+        other = same_zerodha_user(value, exclude=self.instance)
+        if other:
+            raise serializers.ValidationError(f"Already used by '{other.label}'.")
+        return value
 
     def validate_multiplier(self, value):
         if value <= 0:

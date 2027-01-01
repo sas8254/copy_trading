@@ -10,6 +10,8 @@ from __future__ import annotations
 from decimal import Decimal
 from urllib.parse import quote
 
+import requests
+from django.conf import settings
 from kiteconnect import exceptions as kex
 from kiteconnect.connect import KiteConnect
 
@@ -36,7 +38,16 @@ _TERMINAL_TYPES = (
 )
 
 
+# Zerodha's own wording when its order system didn't answer in time. The order
+# may still have gone through, whatever exception type it arrives as.
+_UNSURE_HINTS = ("timed out", "check the order book", "check the orderbook")
+# Order types that must carry a market protection value when sent by API.
+_PROTECTED_TYPES = ("MARKET", "SL-M")
+
+
 def _classify(exc: Exception) -> str:
+    if any(h in str(exc).lower() for h in _UNSURE_HINTS):
+        return "transient"
     if isinstance(exc, _TERMINAL_TYPES):
         return "terminal"
     msg = str(exc).lower()
@@ -47,7 +58,20 @@ def _error(prefix: str, exc: Exception) -> BrokerError:
     """Wrap a Kite exception; token errors get code="token" so callers can
     tell the user to log in again."""
     code = "token" if isinstance(exc, kex.TokenException) else ""
-    return BrokerError(f"{prefix}: {exc}", kind=_classify(exc), code=code)
+    return BrokerError(f"{prefix}: {exc}", kind=_classify(exc), code=code,
+                       unsure=_may_have_arrived(exc))
+
+
+def _may_have_arrived(exc: Exception) -> bool:
+    """Could the request have been carried out despite this error? Only a
+    clear refusal, or never having connected, counts as a no."""
+    if _classify(exc) == "terminal" or isinstance(exc, requests.exceptions.ConnectTimeout):
+        return False
+    return getattr(exc, "code", None) != 429  # 429 = refused, too many requests
+
+
+def _protection(order_type: str) -> float | None:
+    return settings.COPYTRADING_MARKET_PROTECTION if order_type in _PROTECTED_TYPES else None
 
 
 class ZerodhaClient(BrokerClient):
@@ -92,6 +116,7 @@ class ZerodhaClient(BrokerClient):
                     last_price=Decimal(str(p.get("last_price", 0) or 0)),
                     pnl=Decimal(str(p.get("pnl", 0) or 0)),
                     product=p.get("product", ""),
+                    overnight_quantity=int(p.get("overnight_quantity") or 0),
                 )
             )
         return result
@@ -122,6 +147,7 @@ class ZerodhaClient(BrokerClient):
                 price=order.price,
                 trigger_price=order.trigger_price,
                 tag=order.tag,
+                market_protection=_protection(order.order_type),
             )
         except Exception as exc:  # noqa: BLE001
             raise _error("Place order failed", exc) from exc
@@ -135,6 +161,7 @@ class ZerodhaClient(BrokerClient):
                 order_type=order_type,
                 price=price,
                 trigger_price=trigger_price,
+                market_protection=_protection(order_type),
             )
         except Exception as exc:  # noqa: BLE001
             raise _error("Modify order failed", exc) from exc
